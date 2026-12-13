@@ -1,0 +1,100 @@
+#!/bin/sh
+# MiniMax H3 Image Universal (text to picture) — everything the worker image needs. The Dockerfile in your copy downloads this file
+# from the original repo on every build, so fixes made there reach you with a rebuild.
+set -eu
+# civitai.env in your copy wins over the Dockerfile lines (CIVITAI_TOKEN, CIVITAI_MODEL)
+if [ -f /setup/civitai.env ]; then
+  for k in CIVITAI_TOKEN CIVITAI_MODEL; do
+    v=$(sed -n "s/^[[:space:]]*$k[[:space:]]*=//p" /setup/civitai.env | tr -d '\r"'"'"' ' | head -n 1)
+    [ -z "$v" ] || eval "$k=\$v"
+  done
+fi
+export CIVITAI_TOKEN CIVITAI_MODEL
+case "${CIVITAI_TOKEN:-}" in ""|PASTE_*) echo "ERROR: put your Civitai token at the top of the Dockerfile" >&2; exit 1;; esac
+case "${CIVITAI_MODEL:-}" in ""|PASTE_*) echo "ERROR: put the model's Civitai page link (or version number) at the top of the Dockerfile" >&2; exit 1;; esac
+
+# Find the one file the link means and check it is a MiniMax H3 Image model before downloading it (its tensor names are read
+# from the file's first bytes). It is always saved as diffusion_models/model.safetensors — the pack's workflow loads that name.
+python3 - <<'PY'
+import json, os, re, struct, sys, urllib.request
+token, link = os.environ["CIVITAI_TOKEN"], os.environ["CIVITAI_MODEL"].strip()
+def fail(msg): sys.exit("ERROR: " + msg)
+def get(path):
+    req = urllib.request.Request("https://civitai.com/api/v1/" + path, headers={"Authorization": "Bearer " + token, "User-Agent": "cobaltpear"})
+    try: return json.load(urllib.request.urlopen(req, timeout=60))
+    except Exception as e: fail(f"could not ask Civitai about {link!r} ({e})")
+# the whole H3 Image model as one .safetensors that plain ComfyUI loads on a 48 GB GPU: INT8 first, then FP8 (not GGUF, NVFP4, INT4, BF16)
+def rank(f):
+    fp, name = (f.get("metadata", {}).get("fp") or "").lower(), f["name"].lower()
+    if f.get("type") not in ("Model", "Diffusion Model") or f.get("metadata", {}).get("format") != "SafeTensor" or f.get("sizeKB", 0) < 15e6: return None
+    if re.search(r"nvfp4|int4|gguf|mxfp|w[0-7]a\d", name): return None   # w4a8, w6a8 …: weights below 8 bits
+    return 0 if fp == "int8" or "int8" in name else 1 if fp == "fp8" or "fp8" in name else None
+def usable(v): return sorted((f for f in v.get("files", []) if rank(f) is not None), key=lambda f: (rank(f), f.get("sizeKB", 0)))   # same kind: the smaller file fits the GPU
+m = re.search(r"modelVersionId=(\d+)", link) or re.fullmatch(r"(\d+)", link)
+if m: version = get(f"model-versions/{m.group(1)}")
+else:
+    m = re.search(r"/models/(\d+)", link) or fail(f"CIVITAI_MODEL {link!r} is not a Civitai model link")
+    vs = get(f"models/{m.group(1)}")["modelVersions"]
+    # the newest version with a file this worker can load — MiniMax H3 Image first (some image versions are listed as MiniMax H3)
+    version = next((v for v in vs if v.get("baseModel") == "MiniMax H3 Image" and usable(v)), None) or next((v for v in vs if usable(v)), vs[0])
+    version = get(f"model-versions/{version['id']}")
+base, kind = version.get("baseModel", ""), version.get("model", {}).get("type", "")
+print(f"Civitai: {version.get('model', {}).get('name')} — {version.get('name')} (version {version['id']}, {base}, {kind})")
+if kind != "Checkpoint": fail(f"this is a {kind}, not a Checkpoint")
+if base not in ("MiniMax H3 Image", "MiniMax H3"): fail(f"this is a {base} model — this worker takes MiniMax H3 Image models only")
+files = usable(version)
+if not files: fail("no INT8 or FP8 .safetensors file of the whole model in this version (GGUF, NVFP4, INT4 and BF16 files are not taken) — pick another version")
+f = files[0]
+url = f["downloadUrl"] + ("&" if "?" in f["downloadUrl"] else "?") + "token=" + token
+def part(a, b): return urllib.request.urlopen(urllib.request.Request(url, headers={"Range": f"bytes={a}-{b}", "User-Agent": "cobaltpear"}), timeout=120).read()
+n = struct.unpack("<Q", part(0, 7))[0]
+keys = list(json.loads(part(8, 7 + n)))
+keys = [re.sub(r"^(model\.)?diffusion_model\.", "", k) for k in keys]   # some files keep the full-checkpoint prefix
+if not (any(k.startswith("video_patch_proj") for k in keys) and any(k.startswith("condition_proj") for k in keys)):
+    fail(f"{f['name']} is not a MiniMax H3 model inside, though Civitai lists it as {base} — pick another version")
+if any(k.startswith("audio_patch_proj") for k in keys):   # the video model has a sound stream, the image model has none
+    fail(f"{f['name']} is a MiniMax H3 video model — use cobaltpear/civitai-minimax-h3 for it, or pick a MiniMax H3 Image version")
+print(f"Downloading {f['name']} ({f.get('sizeKB', 0) / 1e6:.1f} GB)")
+open("/tmp/model.url", "w").write(url)
+open("/tmp/model.sha", "w").write(f.get("hashes", {}).get("SHA256", "").lower())
+json.dump({"version": version["id"], "name": version.get("model", {}).get("name"), "file": f["name"], "base": base}, open("/comfyui/models/diffusion_models/model.json", "w"))
+PY
+
+# file <dest> <url> <sha256> — starts the download in the background, many connections per file, so the three big files
+# (about 37 GB) arrive within RunPod's 30-minute build limit. `wait_files` waits for all of them and checks each one.
+apt-get update -qq && apt-get install -y -qq aria2 >/dev/null
+CHECKS="" PIDS=""
+file() {
+  aria2c -q -x 16 -s 16 -k 64M --file-allocation=none --max-tries=5 --retry-wait=10 -d "$(dirname "$1")" -o "$(basename "$1")" "$2" &
+  PIDS="$PIDS $!"
+  [ -z "$3" ] || CHECKS="$CHECKS$3  $1
+"
+}
+wait_files() {
+  for pid in $PIDS; do wait "$pid" || { echo "ERROR: a model download failed" >&2; exit 1; }; done
+  printf "%s" "$CHECKS" | sha256sum -c - || { echo "ERROR: a model file doesn't match its SHA-256 — try the build again" >&2; exit 1; }
+}
+
+# your model (its SHA-256 from Civitai; a file Civitai lists without one is not checked)
+file /comfyui/models/diffusion_models/model.safetensors "$(cat /tmp/model.url)" "$(cat /tmp/model.sha)"
+[ -s /tmp/model.sha ] || echo "No SHA-256 listed for this file — not checked"
+rm -f /tmp/model.url /tmp/model.sha
+
+# the text encoder every MiniMax H3 model uses — Comfy-Org/MiniMax-H3 (MiniMax H3 Community License), pinned by SHA-256 (15.7 GB)
+file /comfyui/models/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors \
+  "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/77aac5182eb85bb20930536bac73e498bbe2bfd7/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors" \
+  35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6
+
+# the H3 Image VAE — Comfy-Org/MiniMax-H3-Image (1.2 GB)
+file /comfyui/models/vae/minimax_h3_image_vae_fp16.safetensors \
+  "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/bacff39403ac8e4a4cb6e34d5a130455b3da3bf2/vae/minimax_h3_image_vae_fp16.safetensors" \
+  d80e9c2e5cfc9844869961ff5a58c9a9e52182df6bfb30b26018dd7f348721af
+
+# ComfyUI 0.34.0 (base image) → 0.48.2 — for the MiniMax H3 Image nodes. Install into /opt/venv (the one ComfyUI actually runs with).
+cd /comfyui
+git fetch --depth 1 https://github.com/Comfy-Org/ComfyUI.git tag v0.48.2
+git checkout -f v0.48.2
+uv pip install --python /opt/venv/bin/python -r requirements.txt "transformers>=4.50.3,<5" "huggingface-hub<1.0"
+timeout 300 /opt/venv/bin/python main.py --quick-test-for-ci --cpu
+
+wait_files
